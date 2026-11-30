@@ -47,6 +47,9 @@ on the workload's node and find the claim's name or UID in its logs.
 | `NPU is unhealthy, excluding from new allocations` | Check the named device's status; existing claims keep their assignments |
 | `Wrote CDI spec for claim` at debug | Inspect `deviceNodes` when injected devices are missing |
 | `Unprepared devices for claim` | The plugin completed claim cleanup |
+| `Released RSD groups` | The claim's NPUs are back in the default RSD group; `rbln-smi -g` on the node shows them in group 0 |
+| `Failed to unprepare devices for claim` | Read `err`; when the RSD group release failed, the claim stays prepared and kubelet retries the cleanup |
+| `Failed to release RSD group after prepare failure` | A failed prepare could not return its NPUs to group 0; the next prepare of those NPUs or a driver reload does |
 
 [Enable debug logs](../reference/configuration.md#change-logging) if the normal
 stream does not contain enough detail. Preserve active claims and their state

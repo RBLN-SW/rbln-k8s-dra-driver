@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
+	system "github.com/rbln-sw/rblnlib-go/pkg/system/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -38,6 +40,8 @@ func prepareStateFor(t *testing.T, rsdPath string) *DeviceState {
 		},
 	}
 	(sriovInfo{}).setAttributes(st.allocatable["null"].Attributes)
+	st.npuDevices = []resourceapi.Device{st.allocatable["null"]}
+	st.rsdReleaseFn = func(context.Context, []string) ([]uint32, error) { return nil, nil }
 	return st
 }
 
@@ -102,7 +106,7 @@ func TestPrepareDevicesLogsRSDGroup(t *testing.T) {
 	buf := logtest.Capture(t, "info")
 	st := prepareStateFor(t, "/dev/null")
 
-	if _, err := st.prepareDevices(context.Background(), allocatedClaim()); err != nil {
+	if _, _, err := st.prepareDevices(context.Background(), allocatedClaim()); err != nil {
 		t.Fatalf("prepareDevices: %v", err)
 	}
 
@@ -137,6 +141,132 @@ func TestUnprepareLogsTheDevicesItReleased(t *testing.T) {
 	devices, ok := line["devices"].([]any)
 	if !ok || len(devices) != 1 || devices[0] != "null" {
 		t.Errorf("devices = %#v, want [null]", line["devices"])
+	}
+}
+
+// Unprepare used to leave the claim's private RSD group behind, so its NPUs
+// dropped out of the default group (host SDK saw 24 of 32, ctx create rc -19).
+func TestUnprepareReleasesTheClaimRSDGroup(t *testing.T) {
+	buf := logtest.Capture(t, "info")
+	st := prepareStateFor(t, "/dev/null")
+	claim := allocatedClaim()
+	var released [][]string
+	st.rsdReleaseFn = func(_ context.Context, busIDs []string) ([]uint32, error) {
+		released = append(released, busIDs)
+		return []uint32{1}, nil
+	}
+
+	if _, err := st.Prepare(context.Background(), claim); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if len(released) != 0 {
+		t.Fatalf("Prepare released RSD groups: %v", released)
+	}
+	if err := st.Unprepare(context.Background(), string(claim.UID)); err != nil {
+		t.Fatalf("Unprepare: %v", err)
+	}
+	if len(released) != 1 || len(released[0]) != 1 || released[0][0] != "0000:4d:00.0" {
+		t.Fatalf("released = %v, want [[0000:4d:00.0]]", released)
+	}
+	if logtest.Find(logtest.Lines(t, buf), "Released RSD groups") == nil {
+		t.Fatalf("release was not logged: %s", buf.String())
+	}
+}
+
+// Kubelet unprepares a claim whose Prepare failed, but Unprepare cannot see a
+// claim the checkpoint does not record, so the failed Prepare releases the
+// group itself. A failure before the group call leaves groups alone: the
+// devices may not be this claim's (here, an allocation on another node).
+func TestFailedPrepareReleasesOnlyTheRSDGroupItTouched(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		breakIt     func(*DeviceState, *resourceapi.ResourceClaim)
+		wantRelease bool
+	}{
+		{"group call fails", func(st *DeviceState, _ *resourceapi.ResourceClaim) {
+			st.rsdGroupFn = func(context.Context, []string) (string, error) { return "", errors.New("indeterminate") }
+		}, true},
+		{"group has no device path", func(st *DeviceState, _ *resourceapi.ResourceClaim) {
+			st.rsdGroupFn = func(context.Context, []string) (string, error) { return "", nil }
+		}, true},
+		{"device nodes unresolved", func(st *DeviceState, _ *resourceapi.ResourceClaim) {
+			st.resolveNodes = func(context.Context, string) ([]system.DeviceNode, error) { return nil, errors.New("no nodes") }
+		}, true},
+		{"allocated on another node", func(_ *DeviceState, claim *resourceapi.ResourceClaim) {
+			claim.Status.Allocation.Devices.Results[0].Pool = "node-2"
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := prepareStateFor(t, "/dev/null")
+			claim := allocatedClaim()
+			var released [][]string
+			st.rsdReleaseFn = func(_ context.Context, busIDs []string) ([]uint32, error) {
+				released = append(released, busIDs)
+				return nil, nil
+			}
+			tc.breakIt(st, claim)
+			if _, err := st.Prepare(context.Background(), claim); err == nil {
+				t.Fatal("want a prepare error")
+			}
+			var want [][]string
+			if tc.wantRelease {
+				want = [][]string{{"0000:4d:00.0"}}
+			}
+			if !reflect.DeepEqual(released, want) {
+				t.Fatalf("released = %v, want %v", released, want)
+			}
+		})
+	}
+}
+
+// A failed release must keep the claim prepared so kubelet retries it,
+// instead of dropping the only record of which devices to release.
+func TestUnprepareKeepsTheClaimWhenRSDReleaseFails(t *testing.T) {
+	st := prepareStateFor(t, "/dev/null")
+	claim := allocatedClaim()
+	releaseErr := errors.New("rbln-smi group -d failed")
+	st.rsdReleaseFn = func(context.Context, []string) ([]uint32, error) { return nil, releaseErr }
+
+	if _, err := st.Prepare(context.Background(), claim); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := st.Unprepare(context.Background(), string(claim.UID)); !errors.Is(err, releaseErr) {
+		t.Fatalf("Unprepare = %v, want %v", err, releaseErr)
+	}
+	cp := newCheckpoint()
+	if err := st.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp); err != nil {
+		t.Fatal(err)
+	}
+	if cp.V1.PreparedClaims[string(claim.UID)] == nil {
+		t.Fatal("claim dropped from the checkpoint after a failed release")
+	}
+
+	st.rsdReleaseFn = func(context.Context, []string) ([]uint32, error) { return nil, nil }
+	if err := st.Unprepare(context.Background(), string(claim.UID)); err != nil {
+		t.Fatalf("retried Unprepare: %v", err)
+	}
+}
+
+// A device that left the inventory has no bus ID to release by; unprepare
+// must still finish and say why the group was not released.
+func TestUnprepareSkipsRSDReleaseForDevicesOutsideTheInventory(t *testing.T) {
+	buf := logtest.Capture(t, "info")
+	st := prepareStateFor(t, "/dev/null")
+	claim := allocatedClaim()
+	st.rsdReleaseFn = func(context.Context, []string) ([]uint32, error) {
+		t.Fatal("release called without a bus ID")
+		return nil, nil
+	}
+
+	if _, err := st.Prepare(context.Background(), claim); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	st.npuDevices = nil
+	if err := st.Unprepare(context.Background(), string(claim.UID)); err != nil {
+		t.Fatalf("Unprepare: %v", err)
+	}
+	if logtest.Find(logtest.Lines(t, buf), "Prepared device is no longer in the inventory, not releasing its RSD group") == nil {
+		t.Fatalf("skipped release was not logged: %s", buf.String())
 	}
 }
 
