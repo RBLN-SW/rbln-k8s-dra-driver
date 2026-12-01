@@ -23,3 +23,14 @@ func prepareRSDGroup(ctx context.Context, busIDs []string) (string, error) {
 	node, err := machine.WaitForNode(ctx, group.Node)
 	return node.HostPath, err
 }
+
+// releaseRSDGroups returns busIDs to the default RSD group (host /dev/rsd0)
+// and reports the destroyed group IDs. It replaces intersecting groups like
+// prepareRSDGroup: the caller owns the allocation of every function in busIDs.
+func releaseRSDGroups(ctx context.Context, busIDs []string) ([]uint32, error) {
+	c, err := smi.New(smi.Options{ReplaceIntersectingGroups: true})
+	if err != nil {
+		return nil, err
+	}
+	return c.ReleaseGroups(ctx, busIDs)
+}

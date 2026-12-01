@@ -78,6 +78,7 @@ type DeviceState struct {
 	allocatable       AllocatableDevices
 	checkpointManager checkpointmanager.CheckpointManager
 	rsdGroupFn        func(context.Context, []string) (string, error)
+	rsdReleaseFn      func(context.Context, []string) ([]uint32, error)
 	resolveNodes      func(context.Context, string) ([]system.DeviceNode, error)
 	// inventoryFn reads the rbln-smi inventory; tests inject a fake.
 	inventoryFn inventoryFunc
@@ -181,6 +182,7 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		cdi:                      cdi,
 		checkpointManager:        checkpointManager,
 		rsdGroupFn:               prepareRSDGroup,
+		rsdReleaseFn:             releaseRSDGroups,
 		inventoryFn:              inventoryFn,
 		npuDevices:               npuDevices,
 		vfioDevices:              vfioDevices,
@@ -276,7 +278,7 @@ func deviceNameDelta(prev, next []resourceapi.Device) (added, removed, changed [
 	return added, removed, changed
 }
 
-func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceClaim) ([]*drapbv1.Device, error) {
+func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceClaim) (_ []*drapbv1.Device, err error) {
 	s.Lock()
 	defer s.Unlock()
 
@@ -297,7 +299,16 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 			GetDevices(), nil
 	}
 
-	preparedDevices, err := s.prepareDevices(ctx, claim)
+	preparedDevices, rsdBusIDs, err := s.prepareDevices(ctx, claim)
+	// Kubelet unprepares a claim even when its Prepare never succeeded, but
+	// Unprepare no-ops for a claim the checkpoint does not record. So any
+	// failure from here on releases the RSD group this call created; a retry
+	// regroups.
+	defer func() {
+		if err != nil && len(rsdBusIDs) > 0 {
+			s.rollbackRSDGroups(ctx, rsdBusIDs)
+		}
+	}()
 	if err != nil {
 		return nil, fmt.Errorf("prepare failed: %w", err)
 	}
@@ -327,6 +338,17 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 
 	return preparedClaims[claimUID].GetDevices(), nil
+}
+
+// rollbackRSDGroups returns the NPUs of a failed Prepare to the default RSD
+// group. Like the metadata rollback, its own failure is only logged; the
+// prepare error is what the caller returns.
+func (s *DeviceState) rollbackRSDGroups(ctx context.Context, busIDs []string) {
+	if _, err := s.rsdReleaseFn(ctx, busIDs); err != nil {
+		logging.FromContext(ctx).Warn("Failed to release RSD group after prepare failure",
+			"err", err, "busIDs", busIDs,
+			"impact", "these NPUs stay out of the default RSD group until they are prepared again or the driver reloads")
+	}
 }
 
 // rollbackKubeVirtMetadata removes whatever metadata a failed Prepare left
@@ -381,7 +403,7 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimUID string) error {
 	// here an operator cannot reconcile the two halves of a claim's lifecycle.
 	deviceNames := preparedClaims[claimUID].GetDeviceNames()
 
-	if err := s.unprepareDevices(claimUID, preparedClaims[claimUID]); err != nil {
+	if err := s.unprepareDevices(ctx, preparedClaims[claimUID]); err != nil {
 		return fmt.Errorf("unprepare failed: %w", err)
 	}
 
@@ -403,11 +425,14 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimUID string) error {
 	return nil
 }
 
-func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.ResourceClaim) (PreparedDevices, error) {
+// prepareDevices builds the claim's CDI edits. It also returns the bus IDs of
+// the native NPUs it put in an RSD group, from the group call on and with an
+// error too, so a failed Prepare can release that group.
+func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.ResourceClaim) (PreparedDevices, []string, error) {
 	logger := logging.FromContext(ctx)
 
 	if claim.Status.Allocation == nil {
-		return nil, fmt.Errorf("claim not yet allocated")
+		return nil, nil, fmt.Errorf("claim not yet allocated")
 	}
 
 	var results []*resourceapi.DeviceRequestAllocationResult
@@ -418,20 +443,20 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		}
 		allocated, exists := s.allocatable[result.Device]
 		if !exists {
-			return nil, fmt.Errorf("requested device is not allocatable: %v", result.Device)
+			return nil, nil, fmt.Errorf("requested device is not allocatable: %v", result.Device)
 		}
 		if result.Pool != s.nodeName {
-			return nil, fmt.Errorf("allocated pool %q does not match this node %q", result.Pool, s.nodeName)
+			return nil, nil, fmt.Errorf("allocated pool %q does not match this node %q", result.Pool, s.nodeName)
 		}
 		if err := validateAllocatedDevice(ctx, s.sysfsPCIDevicesRoot, allocated); err != nil {
-			return nil, fmt.Errorf("allocated device %s is unavailable: %w", result.Device, err)
+			return nil, nil, fmt.Errorf("allocated device %s is unavailable: %w", result.Device, err)
 		}
 		// Recheck before any CDI/RSD side effects: status may have changed
 		// since the last scan, or periodic scanning may be disabled.
 		if !isVfioDevice(allocated) {
 			health := s.checkDeviceHealth(ctx, allocated)
 			if health.unhealthy {
-				return nil, fmt.Errorf("allocated device %s is unhealthy: %s", result.Device, health.status)
+				return nil, nil, fmt.Errorf("allocated device %s is unhealthy: %s", result.Device, health.status)
 			}
 		}
 		results = append(results, result)
@@ -446,7 +471,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		}
 		busID, err := devicePCIBusID(device)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		npuBusIDs = append(npuBusIDs, busID)
 	}
@@ -459,15 +484,15 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		// Native devices and the toolkit can appear after startup. A failed
 		// runtime read fails this Prepare; kubelet retries when it is ready.
 		if err := s.cdi.CreateCommonSpecFile(ctx); err != nil {
-			return nil, fmt.Errorf("create common CDI spec: %w", err)
+			return nil, nil, fmt.Errorf("create common CDI spec: %w", err)
 		}
 		var err error
 		hostRsdPath, err = s.rsdGroupFn(ctx, npuBusIDs)
 		if err != nil {
-			return nil, fmt.Errorf("prepare RSD group for %v: %w", npuBusIDs, err)
+			return nil, npuBusIDs, fmt.Errorf("prepare RSD group for %v: %w", npuBusIDs, err)
 		}
 		if hostRsdPath == "" {
-			return nil, fmt.Errorf("RSD group preparation returned no device path for %v", npuBusIDs)
+			return nil, npuBusIDs, fmt.Errorf("RSD group preparation returned no device path for %v", npuBusIDs)
 		}
 		logger.Info("Prepared RSD group device", "hostRsdPath", hostRsdPath, "busIDs", npuBusIDs)
 
@@ -501,7 +526,7 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 			edits, err = s.applyConfig(ctx, result.Device, hostRsdPath)
 		}
 		if err != nil {
-			return nil, err
+			return nil, npuBusIDs, err
 		}
 
 		// RDS is a claim-scoped shared device (like /dev/rsd0); inject it once,
@@ -523,10 +548,52 @@ func (s *DeviceState) prepareDevices(ctx context.Context, claim *resourceapi.Res
 		preparedDevices = append(preparedDevices, device)
 	}
 
-	return preparedDevices, nil
+	return preparedDevices, npuBusIDs, nil
 }
 
-func (s *DeviceState) unprepareDevices(claimUID string, devices PreparedDevices) error {
+// unprepareDevices returns the claim's native NPUs to the default RSD group.
+// Kubelet unprepares only after every pod on this node that uses the claim is
+// gone, and the claim holds these devices exclusively until then, so any
+// private group holding them is this claim's. A failure keeps the claim in the
+// checkpoint and kubelet retries the unprepare.
+//
+// The checkpoint stores device names only (CheckpointV1 cannot grow a field),
+// so the bus IDs come from the current inventory. A device the inventory no
+// longer lists is skipped; prepare's ReplaceIntersectingGroups still replaces
+// its group when the device is allocated again.
+func (s *DeviceState) unprepareDevices(ctx context.Context, devices PreparedDevices) error {
+	logger := logging.FromContext(ctx)
+	native := make(map[string]resourceapi.Device, len(s.npuDevices))
+	for _, d := range s.npuDevices {
+		native[d.Name] = d
+	}
+	var busIDs []string
+	for _, pd := range devices {
+		d, ok := native[pd.DeviceName]
+		if !ok {
+			if !slices.ContainsFunc(s.vfioDevices, func(v resourceapi.Device) bool { return v.Name == pd.DeviceName }) {
+				logger.Warn("Prepared device is no longer in the inventory, not releasing its RSD group",
+					"device", pd.DeviceName,
+					"impact", "its functions stay out of the default RSD group until the device is allocated again or the driver reloads")
+			}
+			continue
+		}
+		busID, err := devicePCIBusID(d)
+		if err != nil {
+			return err
+		}
+		busIDs = append(busIDs, busID)
+	}
+	if len(busIDs) == 0 {
+		return nil
+	}
+	released, err := s.rsdReleaseFn(ctx, busIDs)
+	if err != nil {
+		return fmt.Errorf("release RSD groups for %v: %w", busIDs, err)
+	}
+	if len(released) > 0 {
+		logger.Info("Released RSD groups", "groups", released, "busIDs", busIDs)
+	}
 	return nil
 }
 
