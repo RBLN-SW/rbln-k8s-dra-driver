@@ -27,7 +27,7 @@ func newTestState(t *testing.T) *DeviceState {
 	if err := cm.CreateCheckpoint(DriverPluginCheckpointFile, newCheckpoint()); err != nil {
 		t.Fatalf("create checkpoint: %v", err)
 	}
-	return &DeviceState{checkpointManager: cm}
+	return &DeviceState{checkpointManager: cm, bootID: "test-boot"}
 }
 
 // A prepare failure is returned to kubelet but, until now, never logged by the
