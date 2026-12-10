@@ -77,6 +77,8 @@ type DeviceState struct {
 	driverResources   resourceslice.DriverResources
 	allocatable       AllocatableDevices
 	checkpointManager checkpointmanager.CheckpointManager
+	readIntent        func(context.Context) (deviceIntent, error)
+	bootID            string
 	rsdGroupFn        func(context.Context, []string) (string, error)
 	resolveNodes      func(context.Context, string) ([]system.DeviceNode, error)
 	// inventoryFn reads the rbln-smi inventory; tests inject a fake.
@@ -103,69 +105,76 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		inventoryFn = getSystemDevices
 	}
 
-	vfioDevices, vfioSkipped, vfioErr := enumerateVfioDevices(ctx, sysfsRoot, nil)
-	if vfioErr != nil {
-		// Not fatal: a container-only node is unaffected and the periodic
-		// scan retries. Error rather than warn because on a passthrough
-		// node this is the record that explains why no VM can be scheduled.
-		logger.Error("Failed to enumerate vfio-pci NPU devices", "err", vfioErr,
-			"impact", "no passthrough device is published until a scan succeeds")
-		vfioDevices = nil
-	}
-	// rbln-smi runs only when sysfs shows an NPU the native driver could be
-	// exposing. A VM-passthrough node has none (in VF mode its hosting PF
-	// stays native but is not a compute endpoint) and no rbln-smi binary
-	// either. An unreadable sysfs fails open into the rbln-smi path.
-	var npuDevices []resourceapi.Device
-	var npuSkipped []skippedDevice
+	var vfioDevices, npuDevices []resourceapi.Device
 	var npuErr error
-	if candidates, err := countNativeCandidates(ctx, sysfsRoot, nil); err != nil || candidates > 0 {
-		npuDevices, npuSkipped, npuErr = enumerateNpuDevices(ctx, sysfsRoot, inventoryFn)
-	} else {
-		logger.Info("No NPU bound to the native driver, skipping rbln-smi", "vfioDeviceCount", len(vfioDevices))
-	}
-	if npuErr != nil {
-		logger.Error("rbln-smi enumeration failed, starting without native devices", "err", npuErr,
-			"impact", "native NPUs are not published until a device scan succeeds")
-		npuDevices = nil
-	}
-	if len(npuDevices) == 0 && len(vfioDevices) == 0 {
-		// The DaemonSet only lands on nodes labelled as having NPUs, so zero
-		// devices of either kind means the label, the kernel driver and
-		// reality disagree.
-		logger.Warn("No NPU devices found on this node",
-			"impact", "the published ResourceSlice will be empty and no pod can be scheduled here")
-	}
-	// Per-device detail is what answers "the slice shows N devices but the
-	// node has M". Logged once here rather than in the enumeration, which
-	// the scan loop repeats every tick.
-	for _, d := range vfioDevices {
-		logger.Debug("Enumerated vfio-pci NPU device",
-			"device", d.Name,
-			"productName", deviceStringAttr(d, "productName"),
-			"pciDeviceID", deviceStringAttr(d, "pciDeviceID"),
-			"pciBusID", deviceStringAttr(d, pciBusIDAttributeKey),
-			"pcieRoot", deviceStringAttr(d, pcieRootAttributeKey),
-			"iommuGroup", deviceIntAttr(d, iommuGroupAttributeKey),
-			"numaNode", deviceIntAttr(d, numaNodeAttributeKey),
-			"vf", deviceBoolAttr(d, vfAttributeKey))
-	}
-	logSkippedDevices(ctx, slices.Concat(npuSkipped, vfioSkipped))
-	for _, d := range npuDevices {
-		var memoryTotalBytes int64
-		if capacity, ok := d.Capacity["memory"]; ok {
-			memoryTotalBytes = capacity.Value.Value()
+	reader := newIntentReader(config)
+	if reader == nil {
+		var vfioSkipped []skippedDevice
+		var vfioErr error
+		vfioDevices, vfioSkipped, vfioErr = enumerateVfioDevices(ctx, sysfsRoot, nil)
+		if vfioErr != nil {
+			// Not fatal: a container-only node is unaffected and the periodic
+			// scan retries. Error rather than warn because on a passthrough
+			// node this is the record that explains why no VM can be scheduled.
+			logger.Error("Failed to enumerate vfio-pci NPU devices", "err", vfioErr,
+				"impact", "no passthrough device is published until a scan succeeds")
+			vfioDevices = nil
 		}
-		logger.Debug("Enumerated NPU device",
-			"device", d.Name, "productName", deviceStringAttr(d, "productName"), "uuid", deviceStringAttr(d, "uuid"),
-			"pciBusID", deviceStringAttr(d, pciBusIDAttributeKey), "pcieRoot", deviceStringAttr(d, pcieRootAttributeKey),
-			"numaNode", deviceIntAttr(d, numaNodeAttributeKey),
-			"firmwareVersion", deviceStringAttr(d, "firmwareVersion"), "driverVersion", deviceStringAttr(d, "driverVersion"),
-			"memoryTotalBytes", memoryTotalBytes,
-			"vf", deviceBoolAttr(d, vfAttributeKey), "partitionMode", deviceStringAttr(d, partitionModeAttributeKey),
-			"parentPCIBusID", deviceStringAttr(d, parentPCIBusIDAttributeKey), "numVFs", deviceIntAttr(d, numVFsAttributeKey))
-	}
+		// rbln-smi runs only when sysfs shows an NPU the native driver could be
+		// exposing. A VM-passthrough node has none (in VF mode its hosting PF
+		// stays native but is not a compute endpoint) and no rbln-smi binary
+		// either. An unreadable sysfs fails open into the rbln-smi path.
 
+		var npuSkipped []skippedDevice
+
+		if candidates, err := countNativeCandidates(ctx, sysfsRoot, nil); err != nil || candidates > 0 {
+			npuDevices, npuSkipped, npuErr = enumerateNpuDevices(ctx, sysfsRoot, inventoryFn)
+		} else {
+			logger.Info("No NPU bound to the native driver, skipping rbln-smi", "vfioDeviceCount", len(vfioDevices))
+		}
+		if npuErr != nil {
+			logger.Error("rbln-smi enumeration failed, starting without native devices", "err", npuErr,
+				"impact", "native NPUs are not published until a device scan succeeds")
+			npuDevices = nil
+		}
+		if len(npuDevices) == 0 && len(vfioDevices) == 0 {
+			// The DaemonSet only lands on nodes labelled as having NPUs, so zero
+			// devices of either kind means the label, the kernel driver and
+			// reality disagree.
+			logger.Warn("No NPU devices found on this node",
+				"impact", "the published ResourceSlice will be empty and no pod can be scheduled here")
+		}
+		// Per-device detail is what answers "the slice shows N devices but the
+		// node has M". Logged once here rather than in the enumeration, which
+		// the scan loop repeats every tick.
+		for _, d := range vfioDevices {
+			logger.Debug("Enumerated vfio-pci NPU device",
+				"device", d.Name,
+				"productName", deviceStringAttr(d, "productName"),
+				"pciDeviceID", deviceStringAttr(d, "pciDeviceID"),
+				"pciBusID", deviceStringAttr(d, pciBusIDAttributeKey),
+				"pcieRoot", deviceStringAttr(d, pcieRootAttributeKey),
+				"iommuGroup", deviceIntAttr(d, iommuGroupAttributeKey),
+				"numaNode", deviceIntAttr(d, numaNodeAttributeKey),
+				"vf", deviceBoolAttr(d, vfAttributeKey))
+		}
+		logSkippedDevices(ctx, slices.Concat(npuSkipped, vfioSkipped))
+		for _, d := range npuDevices {
+			var memoryTotalBytes int64
+			if capacity, ok := d.Capacity["memory"]; ok {
+				memoryTotalBytes = capacity.Value.Value()
+			}
+			logger.Debug("Enumerated NPU device",
+				"device", d.Name, "productName", deviceStringAttr(d, "productName"), "uuid", deviceStringAttr(d, "uuid"),
+				"pciBusID", deviceStringAttr(d, pciBusIDAttributeKey), "pcieRoot", deviceStringAttr(d, pcieRootAttributeKey),
+				"numaNode", deviceIntAttr(d, numaNodeAttributeKey),
+				"firmwareVersion", deviceStringAttr(d, "firmwareVersion"), "driverVersion", deviceStringAttr(d, "driverVersion"),
+				"memoryTotalBytes", memoryTotalBytes,
+				"vf", deviceBoolAttr(d, vfAttributeKey), "partitionMode", deviceStringAttr(d, partitionModeAttributeKey),
+				"parentPCIBusID", deviceStringAttr(d, parentPCIBusIDAttributeKey), "numVFs", deviceIntAttr(d, numVFsAttributeKey))
+		}
+
+	}
 	cdi, err := NewCDIHandler(config.flags.cdiRoot, "npu")
 	if err != nil {
 		return nil, fmt.Errorf("unable to create CDI handler: %w", err)
@@ -180,6 +189,8 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 		nodeName:                 config.flags.nodeName,
 		cdi:                      cdi,
 		checkpointManager:        checkpointManager,
+		readIntent:               reader,
+		bootID:                   config.bootID,
 		rsdGroupFn:               prepareRSDGroup,
 		inventoryFn:              inventoryFn,
 		npuDevices:               npuDevices,
@@ -199,6 +210,10 @@ func NewDeviceState(ctx context.Context, config *Config) (*DeviceState, error) {
 	}
 
 	if slices.Contains(checkpoints, DriverPluginCheckpointFile) {
+		cp := newCheckpoint()
+		if err := checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp); err != nil {
+			return nil, err
+		}
 		return state, nil
 	}
 
@@ -280,7 +295,6 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	s.Lock()
 	defer s.Unlock()
 
-	logger := logging.FromContext(ctx)
 	claimUID := string(claim.UID)
 	checkpoint := newCheckpoint()
 	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
@@ -288,18 +302,47 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	}
 	preparedClaims := checkpoint.V1.PreparedClaims
 
-	if preparedClaims[claimUID] != nil {
-		// Distinguishing a checkpoint replay from a fresh prepare is what tells
-		// an operator whether a restart reused state or rebuilt it.
-		logger.Debug("Claim already prepared, reusing checkpointed devices",
-			"deviceCount", len(preparedClaims[claimUID]))
-		return preparedClaims[claimUID].
-			GetDevices(), nil
+	identity, err := s.claimIdentity(ctx, claim, preparedClaims[claimUID] != nil)
+	if err != nil {
+		return nil, err
+	}
+	if previous := preparedClaims[claimUID]; previous != nil {
+		prior, known := checkpoint.identity(claimUID)
+		reusable, err := s.canReuseClaim(claimUID, previous, identity, prior, known)
+		if err != nil {
+			return nil, err
+		}
+		if !known {
+			if !reusable {
+				return nil, fmt.Errorf("cannot prove legacy allocation %s without live runtime devices", claimUID)
+			}
+			if err := verifyLegacyGrant(ctx, previous, identity); err != nil {
+				return nil, err
+			}
+		}
+		if reusable {
+			if _, err := s.claimIdentity(ctx, claim, true); err != nil {
+				return nil, err
+			}
+			if !known {
+				checkpoint.recordIdentity(claimUID, identity)
+				if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+					return nil, err
+				}
+			}
+			return previous.GetDevices(), nil
+		}
 	}
 
 	preparedDevices, err := s.prepareDevices(ctx, claim)
 	if err != nil {
 		return nil, fmt.Errorf("prepare failed: %w", err)
+	}
+
+	// Preparing an RSD group or waiting for device nodes can span a PCI
+	// reconfiguration. Re-read the live assignment before publishing it.
+	if _, err := s.claimIdentity(ctx, claim, false); err != nil {
+		return nil, err
 	}
 
 	// Write the metadata before the CDI spec: the spec bind-mounts the
@@ -308,21 +351,29 @@ func (s *DeviceState) Prepare(ctx context.Context, claim *resourceapi.ResourceCl
 	// (owner-marker scan) — metadata left behind by a failed Prepare would
 	// otherwise never be collected, because Unprepare no-ops for claims the
 	// checkpoint does not record.
+	replay := preparedClaims[claimUID] != nil
 	if s.claimHasVfioDevice(claim) {
 		if err := writeKubeVirtMetadata(kubevirtMetadataBasePath, claim, s.allocatable); err != nil {
-			s.rollbackKubeVirtMetadata(ctx, claimUID)
+			if !replay {
+				s.rollbackKubeVirtMetadata(ctx, claimUID)
+			}
 			return nil, fmt.Errorf("unable to write KubeVirt device metadata: %w", err)
 		}
 	}
 
 	if err = s.cdi.CreateClaimSpecFile(ctx, claimUID, preparedDevices); err != nil {
-		s.rollbackKubeVirtMetadata(ctx, claimUID)
+		if !replay {
+			s.rollbackKubeVirtMetadata(ctx, claimUID)
+		}
 		return nil, fmt.Errorf("unable to create CDI spec file for claim: %w", err)
 	}
 
+	checkpoint.recordIdentity(claimUID, identity)
 	preparedClaims[claimUID] = preparedDevices
 	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-		s.rollbackKubeVirtMetadata(ctx, claimUID)
+		if !replay {
+			s.rollbackKubeVirtMetadata(ctx, claimUID)
+		}
 		return nil, fmt.Errorf("unable to sync to checkpoint: %w", err)
 	}
 
@@ -395,6 +446,9 @@ func (s *DeviceState) Unprepare(ctx context.Context, claimUID string) error {
 	}
 
 	delete(preparedClaims, claimUID)
+	if checkpoint.V2 != nil {
+		delete(checkpoint.V2.Identities, claimUID)
+	}
 	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
 		return fmt.Errorf("unable to sync to checkpoint: %w", err)
 	}

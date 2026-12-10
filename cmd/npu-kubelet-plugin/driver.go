@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"os"
 	"time"
 
 	"github.com/RBLN-SW/k8s-dra-driver-npu/pkg/consts"
@@ -29,6 +31,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	coreclientset "k8s.io/client-go/kubernetes"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"k8s.io/dynamic-resource-allocation/resourceslice"
 )
 
 type driver struct {
@@ -45,6 +48,11 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		cancelCtx: config.cancelMainCtx,
 	}
 
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return nil, fmt.Errorf("read kernel boot ID: %w", err)
+	}
+	config.bootID = string(boot)
 	state, err := NewDeviceState(ctx, config)
 	if err != nil {
 		return nil, err
@@ -86,44 +94,51 @@ func NewDriver(ctx context.Context, config *Config) (*driver, error) {
 		"npuDeviceCount", len(state.npuDevices), "vfioDeviceCount", len(state.vfioDevices),
 		"deviceScanInterval", config.flags.deviceScanInterval.String())
 
-	// Started after the startup record so the counts above are read before the
-	// scan loop can start rewriting them.
-	if interval := config.flags.deviceScanInterval; interval > 0 {
-		go driver.runDeviceScan(ctx, interval)
-	}
+	go driver.runManagedScan(ctx, config.flags.deviceScanInterval, helper.PublishResources)
 
 	return driver, nil
 }
 
-// runDeviceScan republishes the ResourceSlice whenever the set of NPU
-// devices, native or vfio-pci bound, changes (see DeviceState.RescanDevices).
-// A failed scan keeps the last complete inventory, still updates device health,
-// logs its own transition, and is retried on the next tick.
-func (d *driver) runDeviceScan(ctx context.Context, interval time.Duration) {
-	logger := logging.FromContext(ctx)
-
+// Managed inventory follows Node intent and live PCI; DCM readiness is never
+// a prerequisite. Publish an empty view on failed discovery or an API outage.
+func (d *driver) runManagedScan(ctx context.Context, interval time.Duration, publish func(context.Context, resourceslice.DriverResources) error) {
+	periodic := interval > 0
+	if !periodic {
+		interval = 5 * time.Second
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-
+	view := emptyResources(d.state.nodeName)
+	scan := true
 	for {
+		intent, err := d.state.readIntent(ctx)
+		managed := intent.Workload != ""
+		if err != nil || periodic || managed || scan {
+			view = emptyResources(d.state.nodeName)
+			if err == nil {
+				var raw resourceslice.DriverResources
+				raw, _, err = d.state.RescanDevices(ctx)
+				if err == nil || !managed {
+					view = d.state.advertisedFor(ctx, raw, intent)
+				}
+			}
+			// Retry failed discovery even when periodic standalone scans are off.
+			scan = managed || err != nil
+			if err != nil {
+				logging.FromContext(ctx).Info("Device inventory unavailable", "error", err)
+			}
+		}
+		// Kubelet can wipe ResourceSlices during re-registration while the
+		// PCI inventory is unchanged. Enqueue the desired pool on each tick;
+		// the Kubernetes publisher only writes when API state differs.
+		if err := publish(ctx, view); err != nil {
+			logging.FromContext(ctx).Error("Publish device inventory", "error", err)
+			scan = true
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-		}
-
-		start := time.Now()
-		// Discovery errors are logged by RescanDevices. Health can still
-		// change on an incomplete discovery and must be published then too.
-		resources, changed, _ := d.state.RescanDevices(ctx)
-		d.state.observeScanDuration(ctx, time.Since(start), interval)
-		if !changed {
-			continue
-		}
-
-		if err := d.helper.PublishResources(ctx, resources); err != nil {
-			logger.Error("Failed to publish resources after device scan", "err", err,
-				"impact", "the ResourceSlice does not reflect the current devices")
 		}
 	}
 }
@@ -133,6 +148,7 @@ func (d *driver) Shutdown() error {
 		d.healthcheck.Stop()
 	}
 	d.helper.Stop()
+
 	return nil
 }
 
