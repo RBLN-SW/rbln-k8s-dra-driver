@@ -57,6 +57,7 @@ type Flags struct {
 }
 
 type Config struct {
+	bootID        string
 	flags         *Flags
 	coreclient    coreclientset.Interface
 	cancelMainCtx func(error)

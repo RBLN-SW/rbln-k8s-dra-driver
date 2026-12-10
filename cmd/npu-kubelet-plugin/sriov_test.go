@@ -200,3 +200,37 @@ func TestPrepareSRIOVUsesVFAddressesAndNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPrepareRetriesWhenVFProfileChangesDuringPreparation(t *testing.T) {
+	st := prepareStateFor(t, "/dev/null")
+	const pf = "0000:17:00.0"
+	const vf = "0000:17:00.1"
+	st.sysfsPCIDevicesRoot = writeFakeSysfs(t, []fakePCIDevice{nativeDevice(pf, "4"), nativeVF(vf, pf)})
+	st.inventoryFn = inventoryOf(npuEntry("null", vf))
+	st.resolveNodes = fixtureNativeNodes(st)
+	st.readIntent = func(context.Context) (deviceIntent, error) {
+		return deviceIntent{Workload: "container", Default: "vf4"}, nil
+	}
+	rescan(t, st)
+	claim := allocatedClaim()
+	claim.Status.Allocation.Devices.Results[0].Device = "null-vf4"
+	st.rsdGroupFn = func(context.Context, []string) (string, error) {
+		writeSRIOVAttr(t, st.sysfsPCIDevicesRoot, pf, "1")
+		return "/dev/null", nil
+	}
+	if _, err := st.Prepare(t.Context(), claim); err == nil || !strings.Contains(err.Error(), "SR-IOV layout changed") {
+		t.Fatalf("expected retry when the same VF address changed profile, got %v", err)
+	}
+	cp := newCheckpoint()
+	if err := st.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, cp); err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.V1.PreparedClaims) != 0 || cp.V2 != nil {
+		t.Fatal("recorded an incompatible VF as prepared")
+	}
+	writeSRIOVAttr(t, st.sysfsPCIDevicesRoot, pf, "4")
+	st.rsdGroupFn = func(context.Context, []string) (string, error) { return "/dev/null", nil }
+	if _, err := st.Prepare(t.Context(), claim); err != nil {
+		t.Fatalf("retry on restored VF: %v", err)
+	}
+}
