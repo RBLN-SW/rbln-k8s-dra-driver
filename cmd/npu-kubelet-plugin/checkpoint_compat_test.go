@@ -41,8 +41,12 @@ func TestPreMigrationCheckpointReplay(t *testing.T) {
 		t.Fatal("replayed claim must not rebuild CDI device nodes")
 		return nil, nil
 	}
-	devices, err := state.Prepare(t.Context(), &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "legacy-claim-uid"}})
-	if err != nil || len(devices) != 1 || devices[0].DeviceName != "rbln1" || devices[0].PoolName != "worker-atom" || devices[0].CdiDeviceIds[0] != "k8s.rebellions.ai/npu=legacy-claim-uid-rbln1" {
-		t.Fatalf("legacy allocation changed: %+v %v", devices, err)
+	devices := cp.V1.PreparedClaims["legacy-claim-uid"].GetDevices()
+	if len(devices) != 1 || devices[0].DeviceName != "rbln1" || devices[0].PoolName != "worker-atom" || devices[0].CdiDeviceIds[0] != "k8s.rebellions.ai/npu=legacy-claim-uid-rbln1" {
+		t.Fatalf("legacy allocation changed: %+v", devices)
 	}
+	if _, err := state.Prepare(t.Context(), &resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "legacy-claim-uid"}}); err == nil {
+		t.Fatal("replayed a legacy allocation without hardware or CDI")
+	}
+
 }

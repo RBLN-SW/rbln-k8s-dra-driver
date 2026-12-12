@@ -338,7 +338,7 @@ func TestMetadataFailedWriteRollbackLeavesLegacyClaimIntact(t *testing.T) {
 	}
 }
 
-func TestPrepareReplaysLegacyMetadataMountsWithoutMigration(t *testing.T) {
+func TestPrepareRetainsLegacyMetadataWhileWaitingForVFIO(t *testing.T) {
 	for _, directoryMount := range []bool{false, true} {
 		name := "file mounts"
 		if directoryMount {
@@ -361,11 +361,10 @@ func TestPrepareReplaysLegacyMetadataMountsWithoutMigration(t *testing.T) {
 			if err := st.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp); err != nil {
 				t.Fatal(err)
 			}
-			// No allocatable inventory or CDI handler: replay must use the saved
-			// result, not prepare again or move the files of a live claim.
-			got, err := st.Prepare(context.Background(), claim)
-			if err != nil || !reflect.DeepEqual(got, devices.GetDevices()) {
-				t.Fatalf("legacy replay changed: %v, %v", got, err)
+			// No local VFIO device yet: request a retry without modifying
+			// the checkpoint or migrating the mounts of a live claim.
+			if _, err := st.Prepare(context.Background(), claim); err == nil {
+				t.Fatal("accepted a VFIO claim without the allocated device")
 			}
 			restored := newCheckpoint()
 			if err := st.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, restored); err != nil {
